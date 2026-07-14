@@ -1,0 +1,1 @@
+ALTER TABLE public.placements ADD COLUMN company_url text;

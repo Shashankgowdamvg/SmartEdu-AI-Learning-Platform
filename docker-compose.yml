@@ -1,0 +1,137 @@
+version: "3.8"
+
+# ================================================================
+# SkillForge — Minimal Local Stack
+# Only the 5 services the app actually needs:
+#   db → auth → rest → gateway (Kong) + chat-service
+# All images already pulled locally by the Supabase CLI.
+# ================================================================
+
+services:
+
+  # ── 1. Postgres (with Supabase auth schema pre-baked) ─────────
+  db:
+    image: public.ecr.aws/supabase/postgres:17.6.1.095
+    container_name: sts_db
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-your-super-secret-password}
+      JWT_SECRET: ${JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # ── 2. Migrations (one-shot, exits after applying schema+seed) ─
+  migrations:
+    image: postgres:15-alpine
+    container_name: sts_migrations
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-your-super-secret-password}
+    volumes:
+      - ./supabase/migrations/20260101000001_schema.sql:/migrations/schema.sql:ro
+      - ./supabase/migrations/20260101000002_seed.sql:/migrations/seed.sql:ro
+    entrypoint: >
+      sh -c "
+        echo 'Setting role passwords...' &&
+        psql -h db -U postgres -d postgres -c \"ALTER USER authenticator WITH PASSWORD '${POSTGRES_PASSWORD:-your-super-secret-password}'\" &&
+        psql -h db -U postgres -d postgres -c \"ALTER USER supabase_auth_admin WITH PASSWORD '${POSTGRES_PASSWORD:-your-super-secret-password}'\" &&
+        echo 'Applying schema...' &&
+        psql -h db -U postgres -d postgres -f /migrations/schema.sql &&
+        echo 'Schema applied' &&
+        psql -h db -U postgres -d postgres -f /migrations/seed.sql &&
+        echo 'Seed applied'
+      "
+    restart: "no"
+
+  # ── 3. GoTrue — Auth ───────────────────────────────────────────
+  supabase-auth:
+    image: public.ecr.aws/supabase/gotrue:v2.188.1
+    container_name: sts_auth
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: http://localhost:8000
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD:-your-super-secret-password}@db:5432/postgres
+      GOTRUE_SITE_URL: http://localhost:8080
+      GOTRUE_URI_ALLOW_LIST: http://localhost:8080
+      GOTRUE_DISABLE_SIGNUP: "false"
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: 3600
+      GOTRUE_JWT_SECRET: ${JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_LOG_LEVEL: warn
+
+  # ── 4. PostgREST — REST API ────────────────────────────────────
+  supabase-rest:
+    image: public.ecr.aws/supabase/postgrest:v14.7
+    container_name: sts_rest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD:-your-super-secret-password}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+
+  # ── 5. Kong — API Gateway (routes /auth/v1 and /rest/v1) ──────
+  gateway:
+    image: public.ecr.aws/supabase/kong:2.8.1
+    container_name: sts_gateway
+    restart: unless-stopped
+    depends_on:
+      - supabase-auth
+      - supabase-rest
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl,basic-auth
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+      SUPABASE_ANON_KEY: ${ANON_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlhdCI6MTYxMzUzMTk4NSwiZXhwIjo0NzY5MjA1OTg1fQ.E9bTV7oBMB4q4TuZIUbhX0L0PvN3S1a4nZBXh2FBhHg}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIiwiaWF0IjoxNjEzNTMxOTg1LCJleHAiOjQ3NjkyMDU5ODV9.FPeHBp07eZ_FWNdnNVdBWkMT5HO8fBF4FzuJZFBQkRQ}
+    volumes:
+      - ./docker/kong.yml:/home/kong/kong.yml:ro
+    ports:
+      - "8000:8000"
+
+  # ── 6. Chat Service (Gemini 2.0 Flash) ────────────────────────
+  chat-service:
+    build:
+      context: ./chat-service
+      dockerfile: Dockerfile
+    container_name: sts_chat
+    restart: unless-stopped
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      PORT: 3100
+    ports:
+      - "3100:3100"
+
+volumes:
+  db_data:
+    name: sts_db_data

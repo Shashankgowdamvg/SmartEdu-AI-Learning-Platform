@@ -1,0 +1,1 @@
+ALTER TABLE public.study_groups ADD COLUMN meeting_link text;
